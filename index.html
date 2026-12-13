@@ -65,7 +65,7 @@
       <label for="quality">Kualitas</label>
       <select id="quality">
         <option value="128">128 kbps</option>
-        <option value="192" selected>192 kbps</option>
+        <option value="256" selected>256 kbps</option>
         <option value="320">320 kbps</option>
       </select>
     </div>
@@ -74,82 +74,104 @@
   <button id="go">Convert &amp; Download MP3</button>
   <div id="status"></div>
 
-  <details>
-    <summary>Pengaturan backend</summary>
-    <label for="backend">URL backend converter</label>
-    <input id="backend" type="url" placeholder="kosong = mode publik GitHub Actions">
-  </details>
 
   <footer>Pakai hanya buat audio yang memang boleh lo pakai ulang
     (no copyright / Creative Commons / punya lo sendiri).</footer>
 </div>
 
+<script src="https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit" async defer></script>
 <script>
 const $ = id => document.getElementById(id);
-const backendInput = $('backend');
-backendInput.value = localStorage.getItem('yt2mp3-backend') || window.YT2MP3_BACKEND || '';
-backendInput.addEventListener('change', () =>
-  localStorage.setItem('yt2mp3-backend', backendInput.value.trim().replace(/\/$/, '')));
-
-const backend = () => backendInput.value.trim().replace(/\/$/, '');
 const fmtDur = s => s == null ? '' : `${Math.floor(s/60)}:${String(s%60).padStart(2,'0')}`;
 function setStatus(msg, cls='') { const el = $('status'); el.textContent = msg; el.className = cls; }
+
+// Server convert publik (cobalt community instances), dicoba berurutan.
+const INSTANCES = [
+  'https://api.cobalt.rpkiinval.id',
+  'https://cobaltapi.squair.xyz',
+  'https://cobalt-api.lamps-dev.dev',
+  'https://cobaltapi.cjs.nz',
+];
 
 let infoTimer;
 $('url').addEventListener('input', () => {
   clearTimeout(infoTimer);
   $('preview').style.display = 'none';
   const url = $('url').value.trim();
-  if (!url || !backend()) return;
+  const id = url.match(/(?:v=|youtu\.be\/|shorts\/|live\/)([\w-]{6,})/)?.[1];
+  if (!id) return;
   infoTimer = setTimeout(async () => {
     try {
-      const r = await fetch(`${backend()}/info?url=${encodeURIComponent(url)}`);
+      const r = await fetch(`https://yt.chocolatemoo53.com/api/v1/videos/${id}`);
       if (!r.ok) return;
       const d = await r.json();
-      $('thumb').src = d.thumbnail || '';
+      $('thumb').src = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
       $('title').textContent = d.title || '';
-      $('meta').textContent = [d.channel, fmtDur(d.duration), d.license].filter(Boolean).join(' · ');
+      $('meta').textContent = [d.author, fmtDur(d.lengthSeconds)].filter(Boolean).join(' \u00b7 ');
       $('preview').style.display = 'flex';
     } catch {}
-  }, 600);
+  }, 500);
 });
+
+function turnstileToken(sitekey) {
+  return new Promise((resolve, reject) => {
+    const box = document.createElement('div');
+    document.body.appendChild(box);
+    const timer = setTimeout(() => reject(new Error('verifikasi timeout')), 60000);
+    const done = fn => v => { clearTimeout(timer); box.remove(); fn(v); };
+    turnstile.render(box, {
+      sitekey, size: 'invisible',
+      callback: done(resolve),
+      'error-callback': done(() => reject(new Error('verifikasi gagal'))),
+    });
+    turnstile.execute(box);
+  });
+}
+
+async function convertVia(instance, url, quality) {
+  const info = await (await fetch(instance + '/')).json();
+  const headers = { 'content-type': 'application/json', accept: 'application/json' };
+  const sitekey = info?.cobalt?.turnstileSitekey;
+  if (sitekey) {
+    const cf = await turnstileToken(sitekey);
+    const sess = await fetch(instance + '/session', {
+      method: 'POST', headers: { 'cf-turnstile-response': cf },
+    });
+    const { token } = await sess.json();
+    if (!token) throw new Error('session gagal');
+    headers.authorization = `Bearer ${token}`;
+  }
+  const r = await fetch(instance + '/', {
+    method: 'POST', headers,
+    body: JSON.stringify({ url, downloadMode: 'audio', audioFormat: 'mp3', audioBitrate: quality }),
+  });
+  const d = await r.json().catch(() => ({}));
+  if ((d.status === 'tunnel' || d.status === 'redirect') && d.url) return d;
+  throw new Error(d.error?.code || `server error ${r.status}`);
+}
 
 $('go').addEventListener('click', async () => {
   const url = $('url').value.trim();
-  if (!url) return setStatus('Tempel link YouTube dulu.', 'error');
-  if (!backend()) {
-    // Mode publik: convert jalan di GitHub Actions lewat issue.
-    const title = `[convert] ${url} ${$('quality').value}`;
-    const body = 'Convert request dari https://perasyudha.github.io/yt2mp3/ — jangan ubah judulnya. Link MP3 akan dikomentar di issue ini.';
-    window.open(`https://github.com/perasyudha/yt2mp3/issues/new?title=${encodeURIComponent(title)}&body=${encodeURIComponent(body)}`, '_blank');
-    return setStatus('Tab GitHub kebuka: klik "Submit new issue", tunggu 1-2 menit, link MP3 muncul sebagai komentar di issue itu.', 'ok');
-  }
+  if (!/(youtube\.com|youtu\.be)/.test(url)) return setStatus('Tempel link YouTube dulu.', 'error');
   $('go').disabled = true;
-  setStatus('Lagi convert… video panjang butuh waktu lebih lama.');
-  try {
-    const r = await fetch(`${backend()}/convert`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ url, quality: $('quality').value }),
-    });
-    if (!r.ok) {
-      const e = await r.json().catch(() => ({}));
-      throw new Error(e.detail || `Backend error ${r.status}`);
-    }
-    const blob = await r.blob();
-    const name = (r.headers.get('content-disposition') || '')
-      .match(/filename\*?=(?:UTF-8'')?"?([^";]+)/)?.[1];
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(blob);
-    a.download = name ? decodeURIComponent(name) : 'audio.mp3';
-    a.click();
-    URL.revokeObjectURL(a.href);
-    setStatus('Beres, MP3 lagi didownload.', 'ok');
-  } catch (e) {
-    setStatus(e.message || 'Convert gagal. Cek backend-nya jalan atau nggak.', 'error');
-  } finally {
-    $('go').disabled = false;
+  let lastErr;
+  for (const instance of INSTANCES) {
+    try {
+      setStatus('Lagi convert\u2026');
+      const d = await convertVia(instance, url, $('quality').value);
+      const a = document.createElement('a');
+      a.href = d.url;
+      a.download = d.filename || 'audio.mp3';
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setStatus('Beres, MP3 lagi didownload.', 'ok');
+      $('go').disabled = false;
+      return;
+    } catch (e) { lastErr = e; }
   }
+  setStatus(`Convert gagal di semua server (${lastErr?.message || 'error'}). Coba lagi sebentar lagi.`, 'error');
+  $('go').disabled = false;
 });
 </script>
 </body>
